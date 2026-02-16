@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Run a Google search via OpenClaw browser and return compact results."""
+
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+
+def run(cmd: str) -> str:
+    proc = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"command failed ({cmd}): {proc.stderr.strip() or proc.stdout.strip()}")
+    return proc.stdout
+
+
+def parse_results(snapshot_text: str, max_results: int = 8):
+    """Parse `openclaw browser snapshot --format text` output for visible links."""
+    results = []
+    seen = set()
+
+    lines = snapshot_text.splitlines()
+    pending_title = None
+
+    for line in lines:
+        # line like: - link "Title" [ref=e136] ...
+        m = re.search(r"-\s*'?link\s+\"(.*?)\"\s+\[ref=", line)
+        if m:
+            pending_title = m.group(1).strip()
+            continue
+
+        # line like: - /url: https://example.com
+        if pending_title and "/url:" in line:
+            m2 = re.search(r"/url:\s*(\S+)", line)
+            if m2:
+                url = m2.group(1).strip()
+                title = pending_title.strip()
+                pending_title = None
+
+                if not url or url.startswith("/search"):
+                    continue
+                if url in seen:
+                    continue
+                if "accounts.google.com" in url or "support.google.com/websearch" in url:
+                    continue
+
+                seen.add(url)
+                results.append((title, url))
+                if len(results) >= max_results:
+                    break
+            continue
+
+        # Reset if line is not link/url context.
+        if line.strip().startswith("-") and "link" not in line:
+            # keep pending_title only for the immediate next /url line
+            pass
+
+    return results
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: google-search \"your query\"", file=sys.stderr)
+        return 2
+
+    query = " ".join(sys.argv[1:]).strip()
+    if not query:
+        print("query cannot be empty", file=sys.stderr)
+        return 2
+
+    encoded = urllib.parse.quote_plus(query)
+    google_url = f"https://www.google.com/search?q={encoded}"
+
+    started_here = False
+    try:
+        status = run("openclaw browser status")
+        if "running: false" in status:
+            run("openclaw browser start")
+            started_here = True
+
+        run(f"openclaw browser open {google_url}")
+        time.sleep(0.8)
+        snapshot = run("openclaw browser snapshot --format text --limit 260")
+
+        results = parse_results(snapshot)
+        if not results:
+            print("No result links parsed from browser snapshot. Raw snapshot follows:\n")
+            print(snapshot)
+            return 0
+
+        print(f"# Google search: {query}")
+        print()
+        for i, (title, url) in enumerate(results, start=1):
+            print(f"{i}. [{title}]({url})")
+        return 0
+
+    finally:
+        if started_here:
+            try:
+                run("openclaw browser stop")
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
